@@ -1,0 +1,6 @@
+/target/
+/toolkit/out/
+/msb/out/
+*.swp
+.DS_Store
+/kernel/out/

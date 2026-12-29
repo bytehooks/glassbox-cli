@@ -1,0 +1,57 @@
+diff --git a/bpf/process.c b/bpf/process.c
+index a877c19..a017303 100644
+--- a/bpf/process.c
++++ b/bpf/process.c
+@@ -954,6 +954,12 @@ int main(int argc, char **argv)
+ 			env.seed_count, tracked_count);
+ 	}
+ 
++	/* The bash readline uretprobe targets /usr/bin/bash. Images without bash (Alpine,
++	 * distroless) would otherwise fail the whole skeleton attach with -ENOENT, losing
++	 * every process event; skip just that probe. */
++	if (access("/usr/bin/bash", F_OK) != 0)
++		bpf_program__set_autoattach(skel->progs.bash_readline, false);
++
+ 	/* Attach tracepoints */
+ 	err = process_bpf__attach(skel);
+ 	if (err) {
+diff --git a/bpf/sslsniff.c b/bpf/sslsniff.c
+index 20db97c..701d7fb 100644
+--- a/bpf/sslsniff.c
++++ b/bpf/sslsniff.c
+@@ -13,6 +13,7 @@
+ #include <stdlib.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <dirent.h>
+ #include <locale.h>
+ #include <wchar.h>
+ #include <string.h>
+@@ -551,6 +552,27 @@ char *find_library_path(const char *libname) {
+ 	}
+ 
+ 	pclose(fp);
++
++	/* musl (Alpine) has no `ldconfig -p`: look in the standard library directories. */
++	static const char *dirs[] = {"/usr/lib", "/lib", "/usr/lib64", "/lib64",
++				     "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
++				     "/usr/local/lib", NULL};
++	size_t n = strlen(libname);
++	for (int i = 0; dirs[i]; i++) {
++		DIR *d = opendir(dirs[i]);
++		struct dirent *de;
++		if (!d)
++			continue;
++		while ((de = readdir(d)) != NULL) {
++			if (strncmp(de->d_name, libname, n) == 0 &&
++			    (de->d_name[n] == '\0' || de->d_name[n] == '.')) {
++				snprintf(path, sizeof(path), "%s/%s", dirs[i], de->d_name);
++				closedir(d);
++				return path;
++			}
++		}
++		closedir(d);
++	}
+ 	return NULL;
+ }
+ 

@@ -1,0 +1,31 @@
+[package]
+name = "glassbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Open-source local microVM sandboxes for AI agents, with egress control, file controls, live fork and eBPF activity capture."
+
+[[bin]]
+name = "glassbox"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+glassbox-activity.workspace = true
+glassbox-egress.workspace = true
+glassbox-otel.workspace = true
+glassbox-policy.workspace = true
+hex.workspace = true
+libc.workspace = true
+microsandbox.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tokio.workspace = true

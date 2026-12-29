@@ -1,0 +1,14 @@
+GlassBox CLI
+Copyright 2026 ByteHooks Inc.
+
+This product includes software developed by ByteHooks (https://bytehooks.com).
+Licensed under the Apache License, Version 2.0.
+
+Third-Party Runtime & Guest Components (Downloaded or Built Separately):
+1. microsandbox (msb) — Apache-2.0 — https://github.com/superradcompany/microsandbox
+   GlassBox uses a modified build (agentd trusted boot hook):
+   https://github.com/bytehooks/microsandbox (tag v0.8.7-glassbox.1, see GLASSBOX.md)
+2. AgentSight (process, sslsniff) — MIT — https://github.com/bytehooks/agentsight
+3. libkrunfw (libkrunfw.so.5.6.1) — LGPL-2.1 (library) / GPL-2.0 (bundled Linux kernel)
+   Exact kernel source & config: https://github.com/bytehooks/libkrunfw (tag v5.6.1-observe.2)
+4. BusyBox (static guest helper) — GPL-2.0 — https://busybox.net/downloads/

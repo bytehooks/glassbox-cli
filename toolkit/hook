@@ -1,0 +1,142 @@
+#!/.msb-boot/busybox sh
+# GlassBox guest boot hook.
+#
+# The GlassBox build of msb (github.com/bytehooks/microsandbox, tag v0.8.7-glassbox.1) runs
+# `/.msb-boot/hook boot` once per boot, before agentd serves anything:
+# - as root with every capability, which no exec gets under `--security restricted`;
+# - inside the workload cgroup, so the VM can still be live-forked;
+# - only when /.msb-boot is a host mount (virtio-fs), so an image cannot supply a hook.
+# The glassbox CLI mounts the sandbox family's boot dir there read-only. It holds this hook, the
+# tracers, a static busybox and an optional `read-only` file (one guest path per line).
+#
+# `hook boot`:
+#   1. remounts every path in /.msb-boot/read-only read-only. Under the restricted profile
+#      nothing in the guest, root included, can undo that (no CAP_SYS_ADMIN);
+#   2. when the capture dir is mounted, mounts tracefs and leaves one privileged helper
+#      running. It reads commands from a root-only FIFO;
+#   3. writes /run/.glassbox/boot: `ok`, or `failed` with the reasons in boot.err.
+#
+# Commands that the CLI runs later as ordinary (restricted) root execs:
+#   hook status        print the boot result; exit 0 ok, 3 failed, 4 the hook never ran
+#   hook start <name>  have the helper (re)start the tracers into /.glassbox-capture/<name>/,
+#                      then wait until they are attached
+#   hook sync          flush guest writes, so the host sees the capture files up to now
+# A fork copies the helper with its privileges, so the CLI restarts capture in the copy with
+# `start <copy name>`.
+B=/.msb-boot/busybox
+T=/.msb-boot
+CAP=/.glassbox-capture
+S=/run/.glassbox
+
+is_ro() {
+	# mountinfo field 5 is the mount point, field 6 its per-mount options.
+	$B awk -v p="$1" '$5 == p { ro = ($6 ~ /(^|,)ro(,|$)/) } END { exit ro ? 0 : 1 }' /proc/self/mountinfo
+}
+
+valid_name() {
+	case "$1" in '' | *[!A-Za-z0-9._-]* | .*) return 1 ;; esac
+	return 0
+}
+
+case "$1" in
+boot)
+	$B mkdir -p $S && $B mount -t tmpfs -o mode=0700,size=64m tmpfs $S || exit 1
+	: >$S/boot.err
+	if [ -f $T/read-only ]; then
+		while IFS= read -r p; do
+			[ -n "$p" ] || continue
+			if [ ! -e "$p" ]; then
+				echo "read-only path does not exist in the image: $p" >>$S/boot.err
+			elif ! { $B mount --bind "$p" "$p" && $B mount -o remount,bind,ro "$p"; }; then
+				echo "could not remount read-only: $p" >>$S/boot.err
+			elif ! is_ro "$p"; then
+				echo "not read-only after remount: $p" >>$S/boot.err
+			fi
+		done <$T/read-only
+	fi
+	if $B mountpoint -q $CAP; then
+		$B mkdir -p /sys/kernel/tracing
+		$B mountpoint -q /sys/kernel/tracing || $B mount -t tracefs nodev /sys/kernel/tracing ||
+			echo "could not mount tracefs (does the guest kernel have CONFIG_FTRACE?)" >>$S/boot.err
+		$B mkfifo -m 0600 $S/ctl || echo "could not create the capture control FIFO" >>$S/boot.err
+		$B setsid $T/hook serve </dev/null >/dev/null 2>&1 &
+	fi
+	if [ -s $S/boot.err ]; then echo failed >$S/boot; else echo ok >$S/boot; fi
+	exit 0
+	;;
+serve)
+	export TMPDIR=$S HOME=$S
+	# Capture output holds TLS plaintext (auth headers included): root-only in the guest.
+	umask 077
+	P1=
+	P2=
+	stop() {
+		[ -z "$P1$P2" ] && return
+		$B kill -TERM $P1 $P2 2>/dev/null
+		# Escalate after 3 s; `wait` reaps them either way.
+		( $B sleep 3; $B kill -KILL $P1 $P2 2>/dev/null ) &
+		K=$!
+		wait $P1 $P2 2>/dev/null
+		$B kill $K 2>/dev/null
+		wait $K 2>/dev/null
+		P1=
+		P2=
+	}
+	trap 'stop; exit 0' TERM INT
+	while :; do
+		read -r cmd arg <$S/ctl || continue
+		case "$cmd" in
+		start)
+			valid_name "$arg" || continue
+			stop
+			OUT=$CAP/$arg
+			$B mkdir -p $OUT && $B chmod 0700 $OUT || continue
+			$B rm -f $OUT/ready
+			n0=$($B stat -c %s $OUT/process.jsonl 2>/dev/null || echo 0)
+			$T/process -m 0 --trace-fs --trace-net --trace-signals </dev/null >>$OUT/process.jsonl 2>>$OUT/process.log &
+			P1=$!
+			$T/sslsniff --handshake </dev/null >>$OUT/sslsniff.jsonl 2>>$OUT/sslsniff.log &
+			P2=$!
+			# Ready when both are attached: the process tracer prints a clock-sync record, and
+			# sslsniff holds one perf event per uprobe. Max 10 s.
+			i=0
+			while [ $i -lt 100 ]; do
+				n=$($B stat -c %s $OUT/process.jsonl 2>/dev/null || echo 0)
+				if [ "$n" -gt "$n0" ] && $B ls -l /proc/$P2/fd 2>/dev/null | $B grep -q perf_event; then break; fi
+				$B sleep 0.1
+				i=$((i + 1))
+			done
+			echo "process_pid=$P1 ssl_pid=$P2 wait_ms=$((i * 100))" >$OUT/ready
+			$B sync
+			;;
+		esac
+	done
+	;;
+status)
+	[ -f $S/boot ] || { echo "the boot hook did not run: this msb is not the GlassBox build" >&2; exit 4; }
+	[ "$($B cat $S/boot)" = ok ] && exit 0
+	$B cat $S/boot.err >&2
+	exit 3
+	;;
+start)
+	valid_name "$2" || { echo "bad capture name: $2" >&2; exit 2; }
+	[ -p $S/ctl ] || { echo "capture is not set up in this sandbox" >&2; exit 4; }
+	$B rm -f $CAP/$2/ready
+	# Blocks while the helper is busy; give up after 5 s rather than hang.
+	$B timeout 5 $B sh -c "echo start $2 >$S/ctl" || { echo "the capture helper is not responding" >&2; exit 5; }
+	i=0
+	while [ $i -lt 150 ]; do
+		[ -f $CAP/$2/ready ] && exit 0
+		$B sleep 0.1
+		i=$((i + 1))
+	done
+	echo "tracers did not attach within 15 s (see $CAP/$2/process.log)" >&2
+	exit 6
+	;;
+sync)
+	$B sync
+	exit 0
+	;;
+esac
+echo "usage: hook boot|status|start <name>|sync" >&2
+exit 2
